@@ -6,6 +6,9 @@
 которые применяются к текущему шеллу через обёртку с `eval`
 (см. `claude_switcher.py shell-init`). Все диалоги идут в stderr,
 чтобы не попасть под `eval`.
+
+`shell-init` заодно печатает автокомплит (`completions`): подкоманды и — для
+`use`/`rm`/`add` — имена профилей, которые он берёт из `claude_switcher.py names`.
 """
 
 import argparse
@@ -24,6 +27,25 @@ ENV_BASE_URL = "ANTHROPIC_BASE_URL"
 ENV_API_KEY = "ANTHROPIC_API_KEY"
 ENV_AUTH_TOKEN = "ANTHROPIC_AUTH_TOKEN"
 MANAGED_VARS = (ENV_BASE_URL, ENV_API_KEY, ENV_AUTH_TOKEN)
+
+# Подкоманды: имя → (алиасы, описание). Один источник и для argparse, и для автокомплита.
+COMMANDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "list": (("ls",), "список профилей"),
+    "add": ((), "добавить/обновить профиль"),
+    "rm": (("remove",), "удалить профиль"),
+    "use": ((), "активировать профиль (печатает export)"),
+    "unset": ((), "сбросить переменные Claude"),
+    "current": (("cur",), "показать активный профиль"),
+    "names": ((), "имена профилей по одному в строке (для автокомплита)"),
+    "completions": ((), "код автокомплита для шелла"),
+    "shell-init": ((), "код shell-обёртки для config.fish / .zshrc"),
+}
+
+# Подкоманды, у которых позиционный аргумент — имя профиля (включая алиасы).
+PROFILE_ARG_COMMANDS = ("use", "rm", "remove", "add")
+
+# Флаги, забирающие следующее слово: при подсчёте позиции аргумента его надо пропустить.
+VALUE_FLAGS = ("--shell", "--base-url", "--key", "--token")
 
 
 def eprint(*args, **kwargs):
@@ -217,6 +239,143 @@ def cmd_current(args, cfg) -> int:
     return 0
 
 
+def cmd_names(args, cfg) -> int:
+    """Имена профилей в stdout — источник для автокомплита и скриптов.
+
+    С --desc строки вида 'name\\tbase-url kind': fish показывает часть после
+    таба как описание кандидата.
+    """
+    for name in sorted(cfg["profiles"]):
+        if args.desc:
+            p = cfg["profiles"][name]
+            kind = "key" if p.get("api_key") else ("token" if p.get("auth_token") else "—")
+            active = " *" if name == cfg["active"] else ""
+            print(f"{name}\t{p.get('base_url', '(default)')} {kind}{active}")
+        else:
+            print(name)
+    return 0
+
+
+# --- автокомплит -------------------------------------------------------------
+
+def all_command_names() -> list[str]:
+    return [name for cmd, (aliases, _) in COMMANDS.items() for name in (cmd, *aliases)]
+
+
+def fish_completions(py: str, sp: str) -> str:
+    """Скрипт автокомплита для fish. Алиас ccs наследует его через --wraps."""
+    subs = " ".join(PROFILE_ARG_COMMANDS)
+    value_flags = " ".join(VALUE_FLAGS)
+    lines = [
+        "# Автокомплит claude-switch: подкоманды и имена профилей.",
+        "# Алиас ccs подхватывает его сам (alias/функция ставит --wraps claude-switch).",
+        "function __claude_switch_words --description 'завершённые слова строки, без флагов'",
+        "    # --cut-at-cursor выбрасывает недописанное слово под курсором, так что",
+        "    # тут только то, что уже введено целиком; words[1] — имя команды.",
+        "    set -l words",
+        "    set -l skip 0",
+        "    for token in (commandline --current-process --tokenize --cut-at-cursor)",
+        "        if test $skip -eq 1",
+        "            set skip 0    # это значение предыдущего флага, не позиционный аргумент",
+        "            continue",
+        "        end",
+        f"        if contains -- $token {value_flags}",
+        "            set skip 1",
+        "            continue",
+        "        end",
+        "        string match -q -- '-*' $token; and continue",
+        "        set -a words $token",
+        "    end",
+        "    printf '%s\\n' $words",
+        "end",
+        "",
+        "function __claude_switch_pos --description 'номер позиционного аргумента под курсором'",
+        "    set -l cur (commandline --current-token)",
+        '    if string match -q -- \'-*\' "$cur"',
+        "        echo 0    # дописывается флаг, а не позиционный аргумент",
+        "    else",
+        "        echo (count (__claude_switch_words))",
+        "    end",
+        "end",
+        "",
+        "function __claude_switch_sub --description 'подкоманда в текущей строке'",
+        "    set -l words (__claude_switch_words)",
+        "    test (count $words) -ge 2; and echo $words[2]",
+        "end",
+        "",
+        "complete -c claude-switch -f",
+    ]
+    for cmd, (aliases, help_text) in COMMANDS.items():
+        for name in (cmd, *aliases):
+            lines.append(
+                "complete -c claude-switch -n 'test (__claude_switch_pos) -eq 1' "
+                f"-a {shlex.quote(name)} -d {shlex.quote(help_text)}"
+            )
+    lines.append(
+        "complete -c claude-switch -n 'test (__claude_switch_pos) -eq 2; "
+        f'and contains -- "$(__claude_switch_sub)" {subs}\' '
+        f"-a '(command {py} {sp} names --desc)'"
+    )
+    return "\n".join(lines)
+
+
+def posix_completions(py: str, sp: str) -> str:
+    """Скрипт автокомплита для bash/zsh (в zsh — через bashcompinit)."""
+    cmds = shlex.quote(" ".join(all_command_names()))
+    subs = "|".join(PROFILE_ARG_COMMANDS)
+    value_flags = "|".join(VALUE_FLAGS)
+    return f"""# Автокомплит claude-switch: подкоманды и имена профилей.
+_claude_switch_complete() {{
+  local cur sub name i pos skip
+  cur=${{COMP_WORDS[COMP_CWORD]}}
+  # Позиция слова под курсором среди позиционных аргументов и первая подкоманда.
+  sub=""; pos=1; skip=0
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    if [ "$skip" = 1 ]; then
+      # значение флага; '=' из '--shell=fish' bash отдаёт отдельным словом
+      [ "${{COMP_WORDS[i]}}" = "=" ] || skip=0
+      continue
+    fi
+    case ${{COMP_WORDS[i]}} in
+      {value_flags}) skip=1; continue ;;
+      -*) continue ;;
+    esac
+    pos=$((pos + 1))
+    [ -n "$sub" ] || sub=${{COMP_WORDS[i]}}
+  done
+
+  COMPREPLY=()
+  if [ "$pos" = 1 ]; then
+    COMPREPLY=($(compgen -W {cmds} -- "$cur"))
+    return
+  fi
+  [ "$pos" = 2 ] || return
+  case "$sub" in
+    {subs}) ;;
+    *) return ;;
+  esac
+  # Имена читаем построчно: compgen -W побил бы кавычки и пробелы в имени.
+  while IFS= read -r name; do
+    case "$name" in "$cur"*) COMPREPLY+=("$name") ;; esac
+  done < <(command {py} {sp} names 2>/dev/null)
+}}
+if [ -n "${{ZSH_VERSION-}}" ]; then
+  autoload -Uz bashcompinit 2>/dev/null && bashcompinit 2>/dev/null
+fi
+complete -F _claude_switch_complete claude-switch ccs 2>/dev/null"""
+
+
+def completions_for(shell: str) -> str:
+    py = shlex.quote(sys.executable)
+    sp = shlex.quote(str(Path(__file__).resolve()))
+    return fish_completions(py, sp) if shell == "fish" else posix_completions(py, sp)
+
+
+def cmd_completions(args, cfg) -> int:
+    print(completions_for(args.shell))
+    return 0
+
+
 def cmd_shell_init(args, cfg) -> int:
     script_path = Path(__file__).resolve()
     py = shlex.quote(sys.executable)
@@ -225,7 +384,7 @@ def cmd_shell_init(args, cfg) -> int:
     if args.shell == "fish":
         # В fish команды use/unset выводят `set -gx ...`; eval применяет их к шеллу.
         print(f"""function claude-switch
-    switch $argv[1]
+    switch "$argv[1]"
         case use unset
             eval (command {py} {sp} --shell fish $argv | string collect)
         case '*'
@@ -233,6 +392,8 @@ def cmd_shell_init(args, cfg) -> int:
     end
 end
 alias ccs=claude-switch""")
+        print()
+        print(completions_for("fish"))
         return 0
 
     print(f"""claude-switch() {{
@@ -246,6 +407,8 @@ alias ccs=claude-switch""")
   esac
 }}
 alias ccs=claude-switch""")
+    print()
+    print(completions_for("posix"))
     return 0
 
 
@@ -274,31 +437,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
-    p_list = sub.add_parser("list", aliases=["ls"], help="список профилей")
+    def add_cmd(name: str) -> argparse.ArgumentParser:
+        aliases, help_text = COMMANDS[name]
+        return sub.add_parser(name, aliases=list(aliases), help=help_text)
+
+    p_list = add_cmd("list")
     p_list.set_defaults(func=cmd_list)
 
-    p_add = sub.add_parser("add", help="добавить/обновить профиль")
+    p_add = add_cmd("add")
     p_add.add_argument("name")
     p_add.add_argument("--base-url", dest="base_url", default=None)
     p_add.add_argument("--key", dest="key", default=None, help="api-key (иначе спросит без эха)")
     p_add.add_argument("--token", dest="token", default=None, help="auth-token вместо api-key")
     p_add.set_defaults(func=cmd_add)
 
-    p_rm = sub.add_parser("rm", aliases=["remove"], help="удалить профиль")
+    p_rm = add_cmd("rm")
     p_rm.add_argument("name")
     p_rm.set_defaults(func=cmd_rm)
 
-    p_use = sub.add_parser("use", help="активировать профиль (печатает export)")
+    p_use = add_cmd("use")
     p_use.add_argument("name", nargs="?", default=None)
     p_use.set_defaults(func=cmd_use)
 
-    p_unset = sub.add_parser("unset", help="сбросить переменные Claude")
+    p_unset = add_cmd("unset")
     p_unset.set_defaults(func=cmd_unset)
 
-    p_cur = sub.add_parser("current", aliases=["cur"], help="показать активный профиль")
+    p_cur = add_cmd("current")
     p_cur.set_defaults(func=cmd_current)
 
-    p_init = sub.add_parser("shell-init", help="код shell-функции для .zshrc")
+    p_names = add_cmd("names")
+    p_names.add_argument("--desc", action="store_true",
+                         help="дописать через таб base-url и тип секрета (описание для fish)")
+    p_names.set_defaults(func=cmd_names)
+
+    p_comp = add_cmd("completions")
+    p_comp.set_defaults(func=cmd_completions)
+
+    p_init = add_cmd("shell-init")
     p_init.set_defaults(func=cmd_shell_init)
 
     return parser

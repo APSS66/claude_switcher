@@ -31,6 +31,23 @@ python3 /home/s66/vibe_porjects/claude_switcher/claude_switcher.py --shell fish 
 
 Перезапустите шелл или перечитайте конфиг. Появятся команда `claude-switch` и алиас `ccs`.
 
+## Автокомплит
+
+`shell-init` уже включает автокомплит: `Tab` после `ccs` дополняет подкоманды, а после
+`ccs use` / `rm` / `add` — имена профилей (с base-url и типом секрета в описании).
+Отдельная установка не нужна — достаточно перезапустить шелл.
+
+В fish автокомплит можно вынести в отдельный файл, чтобы не грузить его в каждом шелле:
+
+```fish
+python3 /home/s66/vibe_porjects/claude_switcher/claude_switcher.py --shell fish completions \
+    > ~/.config/fish/completions/claude-switch.fish
+```
+
+Алиас `ccs` подхватывает его сам — `alias` создаёт функцию с `--wraps claude-switch`.
+В bash/zsh аналог — `eval "$(… --shell posix completions)"` в `~/.bashrc` / `~/.zshrc`
+(в zsh нужен уже загруженный `compinit`).
+
 ## Использование
 
 ```zsh
@@ -65,7 +82,9 @@ claude-switch rm proxy
 | `current` / `cur` | активный профиль |
 | `unset` | сбросить переменные Claude |
 | `rm <name>` | удалить профиль |
-| `shell-init` | вывести код обёртки для `.zshrc` |
+| `names [--desc]` | имена профилей по одному в строке (источник для автокомплита) |
+| `completions` | код автокомплита для `--shell` |
+| `shell-init` | вывести код обёртки + автокомплита для `config.fish` / `.zshrc` |
 
 ## Заметки по безопасности
 
